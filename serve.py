@@ -94,14 +94,15 @@ MUTATING_MCP = re.compile(
     r"(^|[_\-])(create|update|delete|remove|send|post|put|patch|write|edit|"
     r"insert|upload|submit|approve|reject|close|open|move|rename|set|add|"
     r"assign|invite|pay|order|cancel)([_\-]|$)", re.I)
-RETRY_WAITS = (5, 15, 30, 60, 120)
+RETRY_WAITS = (5, 15, 30, 60, 60, 60, 60, 60, 120, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
     r" tokens|prompt is too long|maximum prompt length"
-    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
+    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|too large|exceed)"
+    r"|request too large|tokens per minute"
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
@@ -1245,7 +1246,7 @@ class Agent:
         await self.record(reply)
         return reply
       except openai.APIStatusError as exc:
-        if exc.status_code == 400 and await self.remedy(str(exc)):
+        if exc.status_code in (400, 413) and await self.remedy(str(exc)):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
@@ -1260,6 +1261,9 @@ class Agent:
       wait = next(waits, None)
       if wait is None:
         raise failure
+      hinted = re.search(r"try again in ([0-9.]+)s", str(failure))
+      if hinted:
+        wait = max(wait, float(hinted.group(1)) + 2)
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
