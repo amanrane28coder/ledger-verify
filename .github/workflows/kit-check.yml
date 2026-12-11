@@ -19,7 +19,7 @@ jobs:
         run: cd /tmp/ple && uv run python -m kit validate $GITHUB_WORKSPACE
       - name: Kit check smoke+MCP (local Groq model, needs GROQ_API_KEY secret)
         env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY || secrets.GROQ }}
         run: |
           if [ -z "$GROQ_API_KEY" ]; then echo 'no GROQ_API_KEY secret, skipping kit check'; exit 0; fi
           # Groq Cloudflare blocks the kit probe's Python-urllib UA; patch local kit copy

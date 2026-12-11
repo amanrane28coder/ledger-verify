@@ -54,8 +54,8 @@ jobs:
           git init -q && git add -A && git -c user.email=ci@local -c user.name=CI commit -qm local-dev
       - name: Run dev subset
         env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN || secrets.HF }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY || secrets.GROQ }}
         run: |
           if [ -z "$HF_TOKEN" ] || [ -z "$GROQ_API_KEY" ]; then
             echo "Missing HF_TOKEN or GROQ_API_KEY repo secret"; exit 1; fi
