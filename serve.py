@@ -148,6 +148,7 @@ DELTA_FIELDS = {
     "annotations",
     "reasoning_content",
     "reasoning",
+    "channel",
 }
 
 client = openai.AsyncOpenAI(
@@ -422,6 +423,11 @@ def visible(text: str) -> str:
   return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
 
 
+# Provider fields an endpoint sent but then refused when echoed back (learned
+# from a 400 naming the property); never send them again in this process.
+DROPPED_FIELDS: set[str] = set()
+
+
 def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
   """Extracts non-null extra fields from a streamed SDK object `part`.
 
@@ -435,7 +441,8 @@ def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
     Dictionary of extra fields not in `known` whose values are not `None`.
   """
   fields = getattr(part, "model_extra", None) or {}
-  return {k: v for k, v in fields.items() if k not in known and v is not None}
+  return {k: v for k, v in fields.items()
+          if k not in known and k not in DROPPED_FIELDS and v is not None}
 
 
 def merged(old: Any, new: Any, key: str = "") -> Any:
@@ -1295,11 +1302,44 @@ class Agent:
           or self.cut_unread()
       )
     return (
-        self.use_responses(error)
+        self.drop_unsupported_field(error)
+        or self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
         or self.shrink_output(error)
     )
+
+  def drop_unsupported_field(self, error: str) -> bool:
+    """Strips a message property the endpoint refuses when echoed back.
+
+    Some endpoints (e.g. Groq serving gpt-oss) send extra fields on the
+    assistant delta and then reject the history containing them with a 400
+    naming the property. Remove it everywhere and never echo it again.
+
+    Args:
+      error: The error message returned by a 400 response.
+
+    Returns:
+      True if a field was found and stripped, so the call can be retried.
+    """
+    match = re.search(r"property '([A-Za-z0-9_]+)' is unsupported", error)
+    if not match or not UNSUPPORTED.search(error):
+      return False
+    field = match.group(1)
+    DROPPED_FIELDS.add(field)
+    stripped = False
+    for message in self.messages:
+      if field in message:
+        del message[field]
+        stripped = True
+      for call in message.get("tool_calls") or []:
+        if field in call:
+          del call[field]
+          stripped = True
+        if field in (call.get("function") or {}):
+          del call["function"][field]
+          stripped = True
+    return stripped
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.

@@ -87,7 +87,9 @@ class Handler(BaseHTTPRequestHandler):
         if not STATE["phases"] or STATE["phases"][-1] != phase:
             STATE["phases"].append(phase)
         text, call = script(phase, n)
-        delta = {"role": "assistant", "content": text or None}
+        # channel: gpt-oss harmony field some endpoints send then refuse echoed
+        delta = {"role": "assistant", "content": text or None, "channel": "final"}
+        assert all("channel" not in m for m in body["messages"]), "channel echoed back"
         finish = "stop"
         if call:
             delta["tool_calls"] = [{
