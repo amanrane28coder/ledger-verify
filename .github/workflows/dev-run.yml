@@ -1,0 +1,79 @@
+name: dev-run
+# Runs a subset of the 29 PLE dev tasks on a GitHub runner (no local Mac).
+# Needs repo secrets: HF_TOKEN (gated dataset, terms accepted) and
+# GROQ_API_KEY (local model + judge). Results upload as a workflow artifact;
+# nothing is committed back automatically.
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: "Comma-separated dev task ids"
+        default: "wind-diaphragm-shear,roof-deck-design"
+      model:
+        description: "Groq model id for harness + judge"
+        default: "openai/gpt-oss-120b"
+jobs:
+  dev:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets
+      - name: Clone PLE kit and patch probe UA
+        run: |
+          git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('/tmp/ple/kit/check.py'); s = p.read_text()
+          s = s.replace('"Content-Type": "application/json", "Authorization"',
+                        '"Content-Type": "application/json", "User-Agent": "ple-kit-probe/1.0", "Authorization"')
+          p.write_text(s)
+          PY
+      - name: Prepare local-model harness variant
+        run: |
+          rm -rf /tmp/harness-local && cp -r $GITHUB_WORKSPACE /tmp/harness-local && cd /tmp/harness-local
+          rm -rf .github artifacts
+          cat > submission.yaml <<YAML
+          name: ledger-verify-local
+          model_api: openai-compatible/${{ inputs.model }}
+          model_base_url: https://api.groq.com/openai/v1
+          install: >-
+            uv venv --python 3.12 /opt/harness/venv
+            && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+          serve: /opt/harness/venv/bin/python {src}/serve.py
+          env:
+            COMPACT_AT_TOKENS: "90000"
+            MAX_OUTPUT_TOKENS: "16000"
+          YAML
+          git init -q && git add -A && git -c user.email=ci@local -c user.name=CI commit -qm local-dev
+      - name: Run dev subset
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$GROQ_API_KEY" ]; then
+            echo "Missing HF_TOKEN or GROQ_API_KEY repo secret"; exit 1; fi
+          cat > /tmp/local.env <<EOF2
+          MODEL_API_KEY=$GROQ_API_KEY
+          HF_TOKEN=$HF_TOKEN
+          JUDGE_BASE_URL=https://api.groq.com/openai/v1
+          JUDGE_API_KEY=$GROQ_API_KEY
+          JUDGE_MODEL=${{ inputs.model }}
+          EOF2
+          cd /tmp/ple && uv run python eval/run.py /tmp/harness-local \
+            --env-file /tmp/local.env --tasks "${{ inputs.tasks }}" --trials 1
+      - name: Upload results and artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-results-${{ github.run_id }}
+          path: |
+            /tmp/ple/runs/
+            /tmp/harness-local/artifacts/
+          retention-days: 30
