@@ -1,0 +1,48 @@
+name: kit-check
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Unit tests (mock model)
+        run: |
+          uv venv /tmp/venv --python 3.12
+          uv pip install --python /tmp/venv/bin/python -r requirements.txt
+          /tmp/venv/bin/python tests/test_harness.py
+      - name: Clone PLE kit
+        run: git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+      - name: Validate submission.yaml
+        run: cd /tmp/ple && uv run python -m kit validate $GITHUB_WORKSPACE
+      - name: Kit check smoke+MCP (local Groq model, needs GROQ_API_KEY secret)
+        if: ${{ secrets.GROQ_API_KEY != '' }}
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          # Groq Cloudflare blocks the kit probe's Python-urllib UA; patch local kit copy
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('/tmp/ple/kit/check.py'); s = p.read_text()
+          s = s.replace('"Content-Type": "application/json", "Authorization"',
+                        '"Content-Type": "application/json", "User-Agent": "ple-kit-probe/1.0", "Authorization"')
+          p.write_text(s)
+          PY
+          rm -rf /tmp/harness-local && cp -r $GITHUB_WORKSPACE /tmp/harness-local && cd /tmp/harness-local
+          cat > submission.yaml <<'YAML'
+          name: ledger-verify-local
+          model_api: openai-compatible/openai/gpt-oss-120b
+          model_base_url: https://api.groq.com/openai/v1
+          install: >-
+            uv venv --python 3.12 /opt/harness/venv
+            && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+          serve: /opt/harness/venv/bin/python {src}/serve.py
+          env:
+            COMPACT_AT_TOKENS: "90000"
+            MAX_OUTPUT_TOKENS: "16000"
+          YAML
+          git init -q && git add -A && git -c user.email=ci@local -c user.name=CI commit -qm local-check
+          printf 'MODEL_API_KEY=%s\n' "$GROQ_API_KEY" > /tmp/local.env
+          cd /tmp/ple && uv run python -m kit check /tmp/harness-local --env-file /tmp/local.env
