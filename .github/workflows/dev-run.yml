@@ -39,6 +39,7 @@ jobs:
         run: |
           rm -rf /tmp/harness-local && cp -r $GITHUB_WORKSPACE /tmp/harness-local && cd /tmp/harness-local
           rm -rf .github artifacts
+          echo 'harbor==0.20.0' >> requirements.txt
           cat > submission.yaml <<YAML
           name: ledger-verify-local
           model_api: openai-compatible/${{ inputs.model }}
@@ -74,6 +75,7 @@ jobs:
         with:
           name: dev-results-${{ github.run_id }}
           path: |
+            results/
             /tmp/ple/runs/
             /tmp/harness-local/artifacts/
           retention-days: 30
