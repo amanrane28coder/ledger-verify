@@ -69,6 +69,10 @@ jobs:
           EOF2
           cd /tmp/ple && uv run python eval/run.py /tmp/harness-local \
             --env-file /tmp/local.env --tasks "${{ inputs.tasks }}" --trials 1
+      - name: Print harness logs
+        if: always()
+        run: |
+          find /tmp/ple/runs -name 'serve.log' -o -name 'ledger-verify-local.txt' 2>/dev/null | while read f; do echo "===== $f"; tail -n 120 "$f"; done
       - name: Upload results and artifacts
         if: always()
         uses: actions/upload-artifact@v4
