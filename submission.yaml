@@ -1,0 +1,14 @@
+name: ledger-verify
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+# Gemini 4 Neon has a ~1M-token context window. Compacting at 400k prompt
+# tokens (vs the 150k default) keeps long engineering source files and tool
+# results in context through the worker phase instead of paying a summary
+# call and losing detail, while still leaving ample room for the 32k-token
+# reply ceiling and the verifier's fresh conversation. Lower this if the
+# submitted model_api is switched to a smaller-window model.
+env:
+  COMPACT_AT_TOKENS: "400000"
