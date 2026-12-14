@@ -10,8 +10,8 @@ on:
         description: "Comma-separated dev task ids"
         default: "wind-diaphragm-shear,roof-deck-design"
       model:
-        description: "Groq model id for harness + judge"
-        default: "openai/gpt-oss-120b"
+        description: "NVIDIA NIM model id for harness + judge"
+        default: "meta/llama-3.3-70b-instruct"
 jobs:
   dev:
     runs-on: ubuntu-latest
@@ -43,27 +43,27 @@ jobs:
           cat > submission.yaml <<YAML
           name: ledger-verify-local
           model_api: openai-compatible/${{ inputs.model }}
-          model_base_url: https://api.groq.com/openai/v1
+          model_base_url: https://integrate.api.nvidia.com/v1
           install: >-
             uv venv --python 3.12 /opt/harness/venv
             && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
           serve: /opt/harness/venv/bin/python {src}/serve.py
           env:
-            COMPACT_AT_TOKENS: "5000"
-            MAX_OUTPUT_TOKENS: "1500"
+            COMPACT_AT_TOKENS: "60000"
+            MAX_OUTPUT_TOKENS: "8000"
           YAML
           git init -q && git add -A && git -c user.email=ci@local -c user.name=CI commit -qm local-dev
       - name: Run dev subset
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN || secrets.HF }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY || secrets.GROQ }}
+          GROQ_API_KEY: ${{ secrets.NVIDIA || secrets.GROQ_API_KEY || secrets.GROQ }}
         run: |
           if [ -z "$HF_TOKEN" ] || [ -z "$GROQ_API_KEY" ]; then
             echo "Missing HF_TOKEN or GROQ_API_KEY repo secret"; exit 1; fi
           cat > /tmp/local.env <<EOF2
           MODEL_API_KEY=$GROQ_API_KEY
           HF_TOKEN=$HF_TOKEN
-          JUDGE_BASE_URL=https://api.groq.com/openai/v1
+          JUDGE_BASE_URL=https://integrate.api.nvidia.com/v1
           JUDGE_API_KEY=$GROQ_API_KEY
           JUDGE_MODEL=${{ inputs.model }}
           EOF2
