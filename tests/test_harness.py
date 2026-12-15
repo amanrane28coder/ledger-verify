@@ -32,6 +32,8 @@ def phase_of(messages):
         return "planner"
     if "INDEPENDENT VERIFICATION" in system:
         return "verifier"
+    if "HARNESS CHECK" in whole:
+        return "continuation"
     if "independent verifier checked" in whole:
         return "fix"
     return "worker"
@@ -42,12 +44,15 @@ def script(phase, n):
     if phase == "planner":
         if n == 0:
             return "", ("bash", {"command": "ls -la"})
-        return ("## Deliverables\ndeliverable.txt with the answer.\n"
+        return ("## Deliverables\n- `deliverable.txt` -- text, the answer.\n"
                 "## Source inventory\nTask text only.\n"
                 "## Hard constraints\nAnswer must be 42.\n"
                 "## Method\nWrite it.\n## Verification checks\nRead it back.\n"
                 "## Unknowns and assumptions\nNone."), None
     if phase == "worker":
+        if STATE["scenario"] == "empty_worker":
+            # run #10 failure mode: ends having written no deliverable
+            return "I read the sources; deliverable to follow.", None
         if n == 0:
             return "", ("write_file", {"path": "deliverable.txt",
                                         "content": "answer 41\n"})
@@ -56,8 +61,13 @@ def script(phase, n):
                 "path": ".ledger-verify/evidence-ledger.md",
                 "content": "# Evidence ledger\n42 | task text | deliverable\n"})
         return "Delivered deliverable.txt: answer 41.", None
+    if phase == "continuation":
+        if n == 0:
+            return "", ("write_file", {"path": "deliverable.txt",
+                                        "content": "answer 42\n"})
+        return "Delivered deliverable.txt: answer 42.", None
     if phase == "verifier":
-        if STATE["scenario"] == "pass":
+        if STATE["scenario"] in ("pass", "empty_worker"):
             return "PASS", None
         # fix scenario: round 1 finds an issue, round 2 passes
         rounds = STATE["counts"].get("verifier_rounds", 0)
@@ -228,9 +238,38 @@ async def test_read_only_gating():
     print("ok read-only gating + PASS detection")
 
 
+async def test_empty_worker_sent_back():
+    reset("empty_worker")
+    s = FakeSession(LONG_TASK, 21600)
+    summary = await serve.solve(s)
+    # worker wrote nothing -> harness check -> continuation -> verifier PASS
+    assert STATE["phases"] == ["planner", "worker", "continuation",
+                               "verifier"], STATE["phases"]
+    assert Path(s.workdir, "deliverable.txt").read_text() == "answer 42\n"
+    assert "42" in summary, summary
+    print("ok empty worker sent back:", STATE["phases"])
+
+
+async def test_deliverable_path_parsing():
+    plan = ("## Deliverables\n- `output/submission.zip` -- zip\n"
+            "- `/filesystem/deliverables/memo.pdf` -- pdf\n"
+            "- `.ledger-verify/plan.md` -- not a deliverable\n"
+            "## Source inventory\n- `project/brief.pdf`\n")
+    assert serve._deliverable_paths(plan) == [
+        "output/submission.zip", "/filesystem/deliverables/memo.pdf"]
+    # bare-token fallback when the planner ignores backticks
+    assert serve._deliverable_paths(
+        "## Deliverables\nWrite report.xlsx and memo.pdf please.\n"
+        "## Method\nUse brief.pdf.") == ["report.xlsx", "memo.pdf"]
+    assert serve._deliverable_paths("") == []
+    print("ok deliverable path parsing")
+
+
 async def main():
     await test_fix_flow()
     await test_pass_stops()
+    await test_empty_worker_sent_back()
+    await test_deliverable_path_parsing()
     await test_smoke_single_phase()
     await test_read_only_gating()
     print("ALL TESTS PASSED")
