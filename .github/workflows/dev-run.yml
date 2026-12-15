@@ -53,6 +53,11 @@ jobs:
             MAX_OUTPUT_TOKENS: "8000"
           YAML
           git init -q && git add -A && git -c user.email=ci@local -c user.name=CI commit -qm local-dev
+      - name: Probe NVIDIA models
+        env:
+          NVIDIA_KEY: ${{ secrets.NVIDIA }}
+        run: |
+          curl -s https://integrate.api.nvidia.com/v1/models -H "Authorization: Bearer $NVIDIA_KEY" | python3 -c "import json,sys; [print(m['id']) for m in json.load(sys.stdin).get('data',[])]"
       - name: Run dev subset
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN || secrets.HF }}
