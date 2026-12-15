@@ -16,7 +16,7 @@ four phases, one shared tool/MCP layer:
 ```
 task ──► (A) Recon+Plan ──► (B) Worker ──► (C) Verifier ──► PASS ──► done
          read-only          ledger +        fresh convo     │ issues
-         ≤10% of time       skeleton-first  read-only       ▼
+         ≤5% of time       skeleton-first  read-only       ▼
                             stops at 25%    stops at 12%   Fix ──► re-verify
                             remaining       remaining      (max 2 rounds)
 ```
@@ -35,8 +35,15 @@ task ──► (A) Recon+Plan ──► (B) Worker ──► (C) Verifier ──
   statements, method, verification checks, unknowns/assumptions. The plan
   is persisted to `.ledger-verify/plan.md` in the task workspace by the
   harness itself, before any worker model call.
-- **(B) Worker** (all tools). Prompt-enforced discipline: skeleton
-  deliverables at exact paths first (crash/timeout safety), then refine;
+- **(B) Worker** (all tools). Skeleton deliverables at exact paths first
+  (crash/timeout safety), then refine. Skeleton-first is not prompt-only:
+  after the worker phase the harness itself checks the plan's deliverable
+  paths exist and are non-empty on disk (or, if the plan named none, that
+  some file outside `.ledger-verify/` changed), and sends the worker back
+  in the same conversation -- stop reading, create the files first -- up
+  to 3 times. Added after dev run #10, where the worker re-read sources
+  for its whole phase and produced no deliverable at all (empty artifact,
+  refused, 0.000);
   an **evidence ledger** at `.ledger-verify/evidence-ledger.md` tracing
   every key input number to its source file/page/sheet/cell, assumptions
   flagged; hard constraints satisfied and checked before any optimisation;
@@ -54,10 +61,11 @@ task ──► (A) Recon+Plan ──► (B) Worker ──► (C) Verifier ──
 
 ### Time and cost budgeting
 
-By share of `limits.agent_timeout_sec`: planner stops when 90% remains,
+By share of `limits.agent_timeout_sec`: planner stops when 95% remains,
 worker when 25% remains, verifier when 12% remains, fix rounds run to a
 wrap-up margin (`clamp(2% of total, 20s, 180s)`). Per-phase elapsed caps
-(planner ≤10% of total, verifier ≤8%, fix ≤6%, each clamped) stop a phase
+(planner ≤5% of total, deliverable-nudge ≤10%, verifier ≤8%,
+fix ≤6%, each clamped) stop a phase
 that started early — e.g. a worker that finished in an hour of a 6-hour
 task — from handing the verifier an unbounded window to burn tokens.
 Token usage is accumulated across phases and logged; per-call usage is

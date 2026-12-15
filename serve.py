@@ -40,6 +40,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import time
 import types
@@ -75,14 +76,20 @@ MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
 # --- ledger-verify phase budgeting (shares of the task's total time) ---
-# Planner wraps up once 10% is used; worker stops with 25% left so checking
-# and fixing always have room; verifier stops with 12% left. Elapsed caps in
-# solve() additionally stop a phase that started early from burning the whole
-# window (cost Pareto: unused time is not spent just because it exists).
-PLAN_STOP_SHARE = 0.90    # stop planning when this share remains
+# Planner wraps up once 5% is used (run #10: a 14.7k-char plan, then a worker
+# that kept re-reading sources and produced nothing); worker stops with 25%
+# left so checking and fixing always have room; verifier stops with 12% left.
+# Elapsed caps in solve() additionally stop a phase that started early from
+# burning the whole window (cost Pareto: unused time is not spent just
+# because it exists).
+PLAN_STOP_SHARE = 0.95    # stop planning when this share remains
 WORK_STOP_SHARE = 0.25    # stop working when this share remains
 VERIFY_STOP_SHARE = 0.12  # stop verifying when this share remains
 MAX_FIX_ROUNDS = 2
+# Times solve() sends the worker back when its deliverables do not exist yet.
+# Prompt-only "skeleton first" failed on run #10, so existence is checked by
+# the harness itself, not trusted to the model.
+MAX_DELIVERABLE_NUDGES = 3
 LEDGER_DIR = ".ledger-verify"
 LEDGER_PATH = LEDGER_DIR + "/evidence-ledger.md"
 PLAN_PATH = LEDGER_DIR + "/plan.md"
@@ -173,8 +180,10 @@ update or delete anything. Inventory what actually exists before assuming anythi
 
 Reply with a structured plan under exactly these headings:
 ## Deliverables
-Each deliverable: exact path, exact format, and what it must contain, quoted/paraphrased from the task. If the \
-task grades a final message too, say what it must state.
+One bullet per deliverable, starting with its exact path in backticks, then exact format and what it must \
+contain, quoted/paraphrased from the task: - `path/to/file.ext` -- format, contents. The harness parses these \
+backticked paths and checks the files exist after the worker phase, so list every graded file and no input \
+files here. If the task grades a final message too, say what it must state.
 ## Source inventory
 Every input file/system you found, what it contains, and which deliverable it feeds. Note anything the task \
 mentions that you could not find.
@@ -1998,6 +2007,76 @@ def _clamp(value: float, low: float, high: float) -> float:
   return max(low, min(high, value))
 
 
+# A path-like token: optional directories, a filename with an extension.
+_PATH_TOKEN = re.compile(r"[\w.\-]+(?:/[\w.\-]+)*\.[A-Za-z0-9]{1,8}\b")
+
+
+def _deliverable_paths(plan: str) -> list[str]:
+  """Extracts deliverable paths from the plan's Deliverables section.
+
+  Backticked paths are authoritative (the planner prompt asks for them);
+  bare path-like tokens are a fallback for plans that ignore the format.
+  Input-looking paths are not filtered by name -- the section is supposed
+  to list graded files only -- but the harness's own ledger directory and
+  URLs never count. Generic: no task-specific names.
+  """
+  section = plan
+  match = re.search(r"^##\s*Deliverables\s*$(.*?)(?=^##\s|\Z)", plan,
+                    re.M | re.S)
+  if match:
+    section = match.group(1)
+  candidates = re.findall(r"`([^`\s]+)`", section)
+  if not candidates:
+    candidates = _PATH_TOKEN.findall(section)
+  paths: list[str] = []
+  for cand in candidates:
+    cand = cand.strip(";:()[]<>\"'").rstrip(".,")
+    if (not cand or "://" in cand or cand.startswith(LEDGER_DIR)
+            or "/.ledger-verify/" in cand or cand in paths):
+      continue
+    if "/" in cand or "." in cand.rsplit("/", 1)[-1]:
+      paths.append(cand)
+  return paths[:20]
+
+
+async def _snapshot_files(session: taskbridge.Session) -> dict[str, str]:
+  """Maps workdir files (outside the ledger dir) to "size mtime" stamps."""
+  try:
+    result = await session.exec(
+        "find " + shlex.quote(session.workdir)
+        + " -type f -not -path '*/" + LEDGER_DIR + "/*'"
+        + " -printf '%p\\t%s\\t%T@\\n' 2>/dev/null | head -n 20000",
+        60,
+    )
+  except Exception:
+    return {}
+  snapshot: dict[str, str] = {}
+  for line in (result.get("output") or "").splitlines():
+    parts = line.rsplit("\t", 2)
+    if len(parts) == 3:
+      snapshot[parts[0]] = parts[1] + " " + parts[2]
+  return snapshot
+
+
+async def _missing_deliverables(
+    agent: Agent, paths: list[str]
+) -> list[str]:
+  """Returns planned deliverable paths that do not exist or are empty."""
+  if not paths:
+    return []
+  checks = "; ".join(
+      "test -s " + shlex.quote(agent.path(p))
+      + " || printf '%s\\n' " + shlex.quote(p)
+      for p in paths
+  )
+  try:
+    result = await agent.session.exec(checks, 60)
+  except Exception:
+    return []  # a failed check must not invent missing files
+  return [line.strip() for line in
+          (result.get("output") or "").splitlines() if line.strip()]
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs plan -> work -> verify -> fix on `session`; returns the summary.
 
@@ -2052,7 +2131,7 @@ async def solve(session: taskbridge.Session) -> str:
     plan = await agent.run_phase(
         "planner", PLANNER, task, {"bash", "read_file", "mcp"},
         stop_at=share(PLAN_STOP_SHARE), wrap_sec=wrap,
-        max_elapsed=cap(0.10, 300, 1800),
+        max_elapsed=cap(0.05, 240, 900),
     )
   await session.log(f"plan ({len(plan)} chars): {plan[:1000]}")
   # Persist plan + ledger skeleton deterministically, before any model work
@@ -2072,6 +2151,9 @@ async def solve(session: taskbridge.Session) -> str:
     await session.log(f"ledger skeleton not written: {exc}")
 
   # (B) Worker, with the ledger discipline in its prompt.
+  deliverables = _deliverable_paths(plan)
+  await session.log(f"planned deliverables: {deliverables}")
+  before = await _snapshot_files(session)
   worker_user = task
   if plan:
     worker_user += f"\n\n## Plan (correct it where the files show it is wrong)\n{plan}"
@@ -2080,6 +2162,49 @@ async def solve(session: taskbridge.Session) -> str:
       stop_at=share(WORK_STOP_SHARE), wrap_sec=wrap, final=True,
   )
   worker_messages = agent.messages
+
+  # (B2) Harness-enforced deliverable existence. Run #10's worker spent its
+  # phase re-reading sources and ended with no deliverable files at all,
+  # despite "skeleton first" in the prompt; an empty artifact scores 0 and
+  # is refused outright. So: check the planned paths on disk (or, when the
+  # plan named none, that any file outside the ledger changed), and send
+  # the worker back -- same conversation, skeleton-first order -- until
+  # gradeable files exist or the worker's time share runs out.
+  for nudge in range(MAX_DELIVERABLE_NUDGES):
+    missing = await _missing_deliverables(agent, deliverables)
+    if not deliverables:
+      after = await _snapshot_files(session)
+      changed = [p for p, stamp in after.items() if before.get(p) != stamp]
+      missing = [] if changed else ["(no deliverable file was created)"]
+    if not missing:
+      break
+    left = session.time_left()
+    if left is not None and left <= share(WORK_STOP_SHARE) + min_step:
+      await session.log(
+          f"deliverables still missing {missing}; no worker time left")
+      break
+    await session.log(
+        f"deliverable check {nudge + 1}: missing {missing}; "
+        "sending worker back")
+    summary = await agent.run_phase(
+        "worker", WORKER,
+        "HARNESS CHECK: the deliverable file(s) below do not exist yet "
+        "(or are empty), so there is currently nothing to grade:\n"
+        + "\n".join("- " + p for p in missing)
+        + "\nStop reading sources. Your first actions now must create "
+        "every missing deliverable at its exact path, in its exact "
+        "format, with real structure (copy the task's template first if "
+        "one exists), before any further calculation or reading. Then "
+        "fill them in from the plan and ledger, re-open each one to "
+        "confirm it parses and is non-empty, and only then reply with "
+        "your summary. If a path above is wrong against the task text, "
+        "create the file at the task's path instead and note the "
+        "correction in the ledger.",
+        None, stop_at=share(WORK_STOP_SHARE), wrap_sec=wrap,
+        max_elapsed=cap(0.10, 300, 1800),
+        final=True, messages=worker_messages,
+    ) or summary
+    worker_messages = agent.messages
 
   # (C) Independent verifier (fresh conversation) + fix rounds.
   for round_no in range(MAX_FIX_ROUNDS):
