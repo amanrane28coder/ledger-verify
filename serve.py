@@ -2160,6 +2160,7 @@ async def solve(session: taskbridge.Session) -> str:
   summary = await agent.run_phase(
       "worker", WORKER, worker_user, None,
       stop_at=share(WORK_STOP_SHARE), wrap_sec=wrap, final=True,
+      max_elapsed=cap(0.35, 600, 5400),
   )
   worker_messages = agent.messages
 
@@ -2201,7 +2202,7 @@ async def solve(session: taskbridge.Session) -> str:
         "create the file at the task's path instead and note the "
         "correction in the ledger.",
         None, stop_at=share(WORK_STOP_SHARE), wrap_sec=wrap,
-        max_elapsed=cap(0.10, 300, 1800),
+        max_elapsed=cap(0.05, 300, 900),
         final=True, messages=worker_messages,
     ) or summary
     worker_messages = agent.messages
@@ -2222,7 +2223,7 @@ async def solve(session: taskbridge.Session) -> str:
         f"## Worker's summary (do not trust it; check the files)\n{summary}",
         {"bash", "read_file", "mcp"},
         stop_at=verify_stop, wrap_sec=wrap,
-        max_elapsed=cap(0.08, 300, 2700),
+        max_elapsed=cap(0.05, 300, 1200),
     )
     await session.log(
         f"verifier round {round_no + 1}: {verdict[:1000]} "
@@ -2242,7 +2243,7 @@ async def solve(session: taskbridge.Session) -> str:
         f"evidence ledger ({LEDGER_PATH}), re-open the changed deliverables "
         "to confirm the fix, then reply with your updated summary.",
         None, stop_at=fix_stop, wrap_sec=wrap,
-        max_elapsed=cap(0.06, 300, 1800),
+        max_elapsed=cap(0.05, 300, 900),
         final=True, messages=worker_messages,
     )
     worker_messages = agent.messages
