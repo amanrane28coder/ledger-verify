@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,6 +43,10 @@ def phase_of(messages):
 def script(phase, n):
     """Returns (text, tool_call_or_None) for the n-th call in a phase."""
     if phase == "planner":
+        if STATE["scenario"] == "zip" and n > 0:
+            return ("## Deliverables\n- `output/report.txt` -- text.\n"
+                    "- `output/submission.zip` -- zip of report.\n"
+                    "## Method\nWrite it."), None
         if n == 0:
             return "", ("bash", {"command": "ls -la"})
         return ("## Deliverables\n- `deliverable.txt` -- text, the answer.\n"
@@ -50,6 +55,12 @@ def script(phase, n):
                 "## Method\nWrite it.\n## Verification checks\nRead it back.\n"
                 "## Unknowns and assumptions\nNone."), None
     if phase == "worker":
+        if STATE["scenario"] == "zip":
+            # runs #17-19 failure mode: deliverable written, zip forgotten
+            if n == 0:
+                return "", ("write_file", {"path": "output/report.txt",
+                                            "content": "answer 42\n"})
+            return "Delivered output/report.txt.", None
         if STATE["scenario"] == "empty_worker":
             # run #10 failure mode: ends having written no deliverable
             return "I read the sources; deliverable to follow.", None
@@ -67,7 +78,7 @@ def script(phase, n):
                                         "content": "answer 42\n"})
         return "Delivered deliverable.txt: answer 42.", None
     if phase == "verifier":
-        if STATE["scenario"] in ("pass", "empty_worker"):
+        if STATE["scenario"] in ("pass", "empty_worker", "zip"):
             return "PASS", None
         # fix scenario: round 1 finds an issue, round 2 passes
         rounds = STATE["counts"].get("verifier_rounds", 0)
@@ -265,10 +276,25 @@ async def test_deliverable_path_parsing():
     print("ok deliverable path parsing")
 
 
+async def test_missing_zip_created_by_harness():
+    reset("zip")
+    s = FakeSession(LONG_TASK + " Package as output/submission.zip.", 21600)
+    await serve.solve(s)
+    zpath = Path(s.workdir, "output/submission.zip")
+    assert zpath.exists() and zpath.stat().st_size > 0
+    with zipfile.ZipFile(zpath) as z:
+        assert z.namelist() == ["report.txt"], z.namelist()
+        assert z.read("report.txt") == b"answer 42\n"
+    assert serve._zip_deliverable_paths(
+        "write output/submission.zip please", []) == ["output/submission.zip"]
+    print("ok missing zip created by harness:", zpath.stat().st_size, "bytes")
+
+
 async def main():
     await test_fix_flow()
     await test_pass_stops()
     await test_empty_worker_sent_back()
+    await test_missing_zip_created_by_harness()
     await test_deliverable_path_parsing()
     await test_smoke_single_phase()
     await test_read_only_gating()
