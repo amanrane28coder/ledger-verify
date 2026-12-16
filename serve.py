@@ -2077,6 +2077,107 @@ async def _missing_deliverables(
           (result.get("output") or "").splitlines() if line.strip()]
 
 
+def _zip_deliverable_paths(task: str, deliverables: list[str]) -> list[str]:
+  """Zip paths named as deliverables in the plan or task text. Generic."""
+  paths: list[str] = []
+  candidates = list(deliverables)
+  candidates += re.findall(r"`([^`\s]+\.zip)`", task)
+  candidates += re.findall(r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.zip)\b", task)
+  for cand in candidates:
+    cand = cand.strip(";:()[]<>\"'").rstrip(".,")
+    if cand.lower().endswith(".zip") and "://" not in cand \
+        and cand not in paths:
+      paths.append(cand)
+  return paths[:5]
+
+
+# Runs inside the task container. Args: zip path, force flag, workdir,
+# planned deliverables (JSON), files changed since before the worker (JSON).
+# Candidate contents, in order: files already under the zip's own directory
+# (the usual output/ layout), else planned non-zip deliverables, else files
+# the worker changed. Never zips the ledger dir or the zip itself.
+_ZIP_SCRIPT = r"""
+import json, os, sys, zipfile
+zip_path, force, workdir = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+planned, changed = json.loads(sys.argv[4]), json.loads(sys.argv[5])
+if os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0 and not force:
+    print("EXISTS"); sys.exit(0)
+parent = os.path.dirname(zip_path) or workdir
+def usable(p):
+    return (os.path.isfile(p) and os.path.getsize(p) > 0
+            and os.path.abspath(p) != os.path.abspath(zip_path)
+            and "/.ledger-verify/" not in p)
+contents = []
+if os.path.abspath(parent) != os.path.abspath(workdir):
+    for root, dirs, files in os.walk(parent):
+        dirs[:] = [d for d in dirs if d != ".ledger-verify"]
+        contents += [os.path.join(root, f) for f in sorted(files)]
+    contents = [p for p in contents if usable(p)]
+if not contents:
+    contents = [p for p in planned if usable(p)]
+if not contents:
+    contents = [p for p in changed if usable(p)]
+contents = contents[:200]
+if not contents:
+    print("EMPTY"); sys.exit(0)
+os.makedirs(parent, exist_ok=True)
+tmp = zip_path + ".tmp-ledger-verify"
+seen = set()
+with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+    for p in contents:
+        arc = os.path.relpath(p, parent)
+        if arc.startswith(".."):
+            arc = os.path.basename(p)
+        if arc in seen:
+            arc = os.path.basename(os.path.dirname(p)) + "/" + arc
+        seen.add(arc)
+        z.write(p, arc)
+os.replace(tmp, zip_path)
+print("CREATED " + ",".join(sorted(seen)))
+"""
+
+
+async def _ensure_zip_deliverables(
+    agent: Agent, zip_paths: list[str], deliverables: list[str],
+    before: dict[str, str], force: set[str] | None = None,
+) -> list[str]:
+  """Deterministically creates any missing zip deliverable.
+
+  Runs #17-19 (Dec 16, 2026) all scored 0.000 with no submission.zip
+  collected, although the workers ran 2+ hours: packaging was left to the
+  model and, under 429 retries, never happened. Zipping is mechanical, so
+  the harness does it -- before the verifier (so it checks the real
+  artifact) and again after any fix round (so contents are not stale).
+  Returns the zip paths this call created.
+  """
+  if not zip_paths:
+    return []
+  after = await _snapshot_files(agent.session)
+  changed = [p for p, stamp in after.items() if before.get(p) != stamp]
+  planned = [agent.path(p) for p in deliverables
+             if not p.lower().endswith(".zip")]
+  created: list[str] = []
+  for zip_path in zip_paths:
+    cmd = "python3 -c " + shlex.quote(_ZIP_SCRIPT) + " " + " ".join(
+        shlex.quote(a) for a in (
+            agent.path(zip_path),
+            "1" if force and zip_path in force else "0",
+            agent.session.workdir,
+            json.dumps(planned),
+            json.dumps(changed),
+        ))
+    try:
+      result = await agent.session.exec(cmd, 120)
+      out = (result.get("output") or "").strip()
+    except Exception as exc:
+      await agent.session.log(f"zip deliverable {zip_path}: failed {exc}")
+      continue
+    await agent.session.log(f"zip deliverable {zip_path}: {out[:500]}")
+    if out.startswith("CREATED"):
+      created.append(zip_path)
+  return created
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs plan -> work -> verify -> fix on `session`; returns the summary.
 
@@ -2207,7 +2308,14 @@ async def solve(session: taskbridge.Session) -> str:
     ) or summary
     worker_messages = agent.messages
 
+  # (B3) Packaging is mechanical: create any missing zip deliverable
+  # deterministically instead of trusting the worker to remember it.
+  zip_paths = _zip_deliverable_paths(task, deliverables)
+  created_zips = await _ensure_zip_deliverables(
+      agent, zip_paths, deliverables, before)
+
   # (C) Independent verifier (fresh conversation) + fix rounds.
+  fixed_any = False
   for round_no in range(MAX_FIX_ROUNDS):
     left = session.time_left()
     if left is not None and left <= wrap + min_step:
@@ -2248,6 +2356,14 @@ async def solve(session: taskbridge.Session) -> str:
     )
     worker_messages = agent.messages
     summary = fixed or summary
+    fixed_any = True
+  # A fix round may have changed files inside a zip; repackage zips we
+  # created, and any zip at all if a fix ran (stale contents grade worse
+  # than a rebuilt archive).
+  if zip_paths and (created_zips or fixed_any):
+    await _ensure_zip_deliverables(
+        agent, zip_paths, deliverables, before,
+        force=set(zip_paths) if fixed_any else set(created_zips))
   await session.log(f"ledger-verify done: tokens {agent.total_tokens}")
   return summary or session.final_message
 
