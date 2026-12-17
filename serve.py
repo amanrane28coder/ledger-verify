@@ -77,14 +77,19 @@ KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
 # --- ledger-verify phase budgeting (shares of the task's total time) ---
 # Planner wraps up once 5% is used (run #10: a 14.7k-char plan, then a worker
-# that kept re-reading sources and produced nothing); worker stops with 25%
-# left so checking and fixing always have room; verifier stops with 12% left.
+# that kept re-reading sources and produced nothing). Reserve ladder (run #20:
+# verifier round 2 left the fix phase only 180s, so caught hard-constraint
+# failures were never corrected): worker stops with 30% left, verifier 1
+# with 22%, fix 1 with 15%, verifier 2 with 8% -- the final fix always
+# starts with at least 8% of total time, never just the wrap margin.
 # Elapsed caps in solve() additionally stop a phase that started early from
 # burning the whole window (cost Pareto: unused time is not spent just
 # because it exists).
 PLAN_STOP_SHARE = 0.95    # stop planning when this share remains
-WORK_STOP_SHARE = 0.25    # stop working when this share remains
-VERIFY_STOP_SHARE = 0.12  # stop verifying when this share remains
+WORK_STOP_SHARE = 0.30    # stop working when this share remains
+VERIFY_STOP_SHARE = 0.22  # verifier round 1 stops when this share remains
+FIX1_STOP_SHARE = 0.15    # fix round 1 stops when this share remains
+VERIFY2_STOP_SHARE = 0.08 # verifier round 2 stops; final fix keeps this
 MAX_FIX_ROUNDS = 2
 # Times solve() sends the worker back when its deliverables do not exist yet.
 # Prompt-only "skeleton first" failed on run #10, so existence is checked by
@@ -2320,7 +2325,7 @@ async def solve(session: taskbridge.Session) -> str:
     left = session.time_left()
     if left is not None and left <= wrap + min_step:
       break
-    verify_stop = max(wrap, share(VERIFY_STOP_SHARE if round_no == 0 else 0.04))
+    verify_stop = max(wrap, share(VERIFY_STOP_SHARE if round_no == 0 else VERIFY2_STOP_SHARE))
     if left is not None and left <= verify_stop + min_step:
       verify_stop = max(wrap, left - min_step - wrap)
       if left <= verify_stop + min_step:
@@ -2331,7 +2336,7 @@ async def solve(session: taskbridge.Session) -> str:
         f"## Worker's summary (do not trust it; check the files)\n{summary}",
         {"bash", "read_file", "mcp"},
         stop_at=verify_stop, wrap_sec=wrap,
-        max_elapsed=cap(0.05, 300, 1200),
+        max_elapsed=cap(0.04, 300, 900),
     )
     await session.log(
         f"verifier round {round_no + 1}: {verdict[:1000]} "
@@ -2342,7 +2347,7 @@ async def solve(session: taskbridge.Session) -> str:
     left = session.time_left()
     if left is not None and left <= wrap + min_step:
       break
-    fix_stop = wrap if round_no == MAX_FIX_ROUNDS - 1 else max(wrap, share(0.05))
+    fix_stop = wrap if round_no == MAX_FIX_ROUNDS - 1 else max(wrap, share(FIX1_STOP_SHARE))
     fixed = await agent.run_phase(
         "fix", WORKER,
         "An independent verifier checked your deliverables against the task "
@@ -2351,7 +2356,7 @@ async def solve(session: taskbridge.Session) -> str:
         f"evidence ledger ({LEDGER_PATH}), re-open the changed deliverables "
         "to confirm the fix, then reply with your updated summary.",
         None, stop_at=fix_stop, wrap_sec=wrap,
-        max_elapsed=cap(0.05, 300, 900),
+        max_elapsed=cap(0.07, 300, 1500),
         final=True, messages=worker_messages,
     )
     worker_messages = agent.messages
