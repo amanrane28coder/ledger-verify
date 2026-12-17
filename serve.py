@@ -2078,8 +2078,27 @@ async def _missing_deliverables(
     result = await agent.session.exec(checks, 60)
   except Exception:
     return []  # a failed check must not invent missing files
-  return [line.strip() for line in
-          (result.get("output") or "").splitlines() if line.strip()]
+  missing = [line.strip() for line in
+             (result.get("output") or "").splitlines() if line.strip()]
+  planned_names = {p.rsplit("/", 1)[-1] for p in paths
+                   if not p.lower().endswith(".zip")}
+  for zp in paths:
+    if zp.lower().endswith(".zip") and zp not in missing and planned_names:
+      try:
+        r = await agent.session.exec(
+            "python3 -c " + shlex.quote(
+                "import sys,zipfile,os;print(chr(10).join("
+                "os.path.basename(n) for n in "
+                "zipfile.ZipFile(sys.argv[1]).namelist()))")
+            + " " + shlex.quote(agent.path(zp)), 60)
+        names = set((r.get("output") or "").split())
+      except Exception:
+        names = set()
+      lacking = sorted(planned_names - names)
+      if lacking:
+        missing.append(zp + " (zip lacks planned deliverables: "
+                       + ", ".join(lacking) + ")")
+  return missing
 
 
 def _zip_deliverable_paths(task: str, deliverables: list[str]) -> list[str]:
@@ -2105,21 +2124,28 @@ _ZIP_SCRIPT = r"""
 import json, os, sys, zipfile
 zip_path, force, workdir = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
 planned, changed = json.loads(sys.argv[4]), json.loads(sys.argv[5])
+planned_names = {os.path.basename(p) for p in planned}
 if os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0 and not force:
-    print("EXISTS"); sys.exit(0)
+    try:
+        names = {os.path.basename(n) for n in zipfile.ZipFile(zip_path).namelist()}
+    except Exception:
+        names = set()
+    if not planned_names or planned_names <= names:
+        print("EXISTS"); sys.exit(0)
+    # Run #21: worker zipped only scripts/JSON, no planned deliverables.
+    # Fall through and repackage from planned files if they exist.
 parent = os.path.dirname(zip_path) or workdir
 def usable(p):
     return (os.path.isfile(p) and os.path.getsize(p) > 0
             and os.path.abspath(p) != os.path.abspath(zip_path)
             and "/.ledger-verify/" not in p)
-contents = []
-if os.path.abspath(parent) != os.path.abspath(workdir):
+contents = [p for p in planned if usable(p)]
+if not contents and os.path.abspath(parent) != os.path.abspath(workdir):
     for root, dirs, files in os.walk(parent):
         dirs[:] = [d for d in dirs if d != ".ledger-verify"]
         contents += [os.path.join(root, f) for f in sorted(files)]
-    contents = [p for p in contents if usable(p)]
-if not contents:
-    contents = [p for p in planned if usable(p)]
+    contents = [p for p in contents if usable(p)
+                and not p.lower().endswith((".py", ".zip", ".pyc"))]
 if not contents:
     contents = [p for p in changed if usable(p)]
 contents = contents[:200]
