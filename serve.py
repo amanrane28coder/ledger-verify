@@ -2026,13 +2026,18 @@ def _deliverable_paths(plan: str) -> list[str]:
   URLs never count. Generic: no task-specific names.
   """
   section = plan
-  match = re.search(r"^##\s*Deliverables\s*$(.*?)(?=^##\s|\Z)", plan,
+  match = re.search(r"^#{1,3}\s*\**Deliverables?\**\s*:?\s*$(.*?)(?=^#{1,3}\s|\Z)", plan,
                     re.M | re.S)
   if match:
     section = match.group(1)
   candidates = re.findall(r"`([^`\s]+)`", section)
   if not candidates:
     candidates = _PATH_TOKEN.findall(section)
+  if not candidates:
+    # Run #22: plan had no parseable Deliverables section -> [] -> gate
+    # disabled, scripts-only zip graded 0. Fall back to whole plan.
+    candidates = re.findall(r"`([^`\s]+\.(?:xlsx|xls|csv|pdf|docx|md|dxf|zip))`", plan)
+    candidates += _PATH_TOKEN.findall(plan)
   paths: list[str] = []
   for cand in candidates:
     cand = cand.strip(";:()[]<>\"'").rstrip(".,")
@@ -2083,7 +2088,7 @@ async def _missing_deliverables(
   planned_names = {p.rsplit("/", 1)[-1] for p in paths
                    if not p.lower().endswith(".zip")}
   for zp in paths:
-    if zp.lower().endswith(".zip") and zp not in missing and planned_names:
+    if zp.lower().endswith(".zip") and zp not in missing:
       try:
         r = await agent.session.exec(
             "python3 -c " + shlex.quote(
@@ -2098,6 +2103,15 @@ async def _missing_deliverables(
       if lacking:
         missing.append(zp + " (zip lacks planned deliverables: "
                        + ", ".join(lacking) + ")")
+      elif not planned_names and names and not any(
+          n.lower().endswith((".xlsx", ".xls", ".csv", ".pdf", ".docx",
+                              ".dxf", ".dwg", ".md", ".txt", ".pptx"))
+          for n in names):
+        # Run #21 pattern, plan named only the zip: scripts/JSON inside
+        # is not a deliverable, however complete the calculations are.
+        missing.append(zp + " (zip contains only scripts/data, no "
+                       "deliverable document: "
+                       + ", ".join(sorted(names)[:8]) + ")")
   return missing
 
 
@@ -2125,12 +2139,18 @@ import json, os, sys, zipfile
 zip_path, force, workdir = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
 planned, changed = json.loads(sys.argv[4]), json.loads(sys.argv[5])
 planned_names = {os.path.basename(p) for p in planned}
-if os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0 and not force:
+existing_names = set()
+if os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0:
     try:
-        names = {os.path.basename(n) for n in zipfile.ZipFile(zip_path).namelist()}
+        existing_names = {os.path.basename(n)
+                          for n in zipfile.ZipFile(zip_path).namelist()}
     except Exception:
-        names = set()
-    if not planned_names or planned_names <= names:
+        existing_names = set()
+if existing_names and not force:
+    deliverableish = any(n.lower().endswith(
+        (".xlsx", ".xls", ".csv", ".pdf", ".docx", ".dxf", ".dwg",
+         ".md", ".txt", ".pptx")) for n in existing_names)
+    if planned_names <= existing_names and (planned_names or deliverableish):
         print("EXISTS"); sys.exit(0)
     # Run #21: worker zipped only scripts/JSON, no planned deliverables.
     # Fall through and repackage from planned files if they exist.
@@ -2151,6 +2171,24 @@ if not contents:
 contents = contents[:200]
 if not contents:
     print("EMPTY"); sys.exit(0)
+# Never degrade: if the existing zip already covers more planned
+# deliverables than the loose files we would repackage from (e.g. the
+# worker put correct deliverables only inside the zip and a fix round
+# forced a repackage), keep the existing zip untouched.
+new_names = {os.path.basename(p) for p in contents}
+if existing_names and planned_names:
+    if len(planned_names & existing_names) > len(planned_names & new_names) \
+            and planned_names & existing_names:
+        print("KEEP existing covers "
+              + ",".join(sorted(planned_names & existing_names)))
+        sys.exit(0)
+elif existing_names and not planned_names:
+    exts = (".xlsx", ".xls", ".csv", ".pdf", ".docx", ".dxf", ".dwg",
+            ".md", ".txt", ".pptx")
+    if any(n.lower().endswith(exts) for n in existing_names) and not any(
+            n.lower().endswith(exts) for n in new_names):
+        print("KEEP existing has deliverable documents")
+        sys.exit(0)
 os.makedirs(parent, exist_ok=True)
 tmp = zip_path + ".tmp-ledger-verify"
 seen = set()
@@ -2303,6 +2341,9 @@ async def solve(session: taskbridge.Session) -> str:
   # plan named none, that any file outside the ledger changed), and send
   # the worker back -- same conversation, skeleton-first order -- until
   # gradeable files exist or the worker's time share runs out.
+  zip_paths = _zip_deliverable_paths(task, deliverables)
+  created_zips = await _ensure_zip_deliverables(
+      agent, zip_paths, deliverables, before)
   for nudge in range(MAX_DELIVERABLE_NUDGES):
     missing = await _missing_deliverables(agent, deliverables)
     if not deliverables:
@@ -2339,10 +2380,9 @@ async def solve(session: taskbridge.Session) -> str:
     ) or summary
     worker_messages = agent.messages
 
-  # (B3) Packaging is mechanical: create any missing zip deliverable
-  # deterministically instead of trusting the worker to remember it.
-  zip_paths = _zip_deliverable_paths(task, deliverables)
-  created_zips = await _ensure_zip_deliverables(
+  # (B3) Packaging is mechanical: re-check after any nudge round, which
+  # may have created the loose deliverables a bad zip was missing.
+  created_zips += await _ensure_zip_deliverables(
       agent, zip_paths, deliverables, before)
 
   # (C) Independent verifier (fresh conversation) + fix rounds.
