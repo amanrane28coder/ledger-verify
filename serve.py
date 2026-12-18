@@ -2391,7 +2391,7 @@ async def solve(session: taskbridge.Session) -> str:
   summary = await agent.run_phase(
       "worker", WORKER, worker_user, None,
       stop_at=share(WORK_STOP_SHARE), wrap_sec=wrap, final=True,
-      max_elapsed=cap(0.35, 600, 5400),
+      max_elapsed=cap(0.25, 600, 3600),
   )
   worker_messages = agent.messages
 
@@ -2414,7 +2414,7 @@ async def solve(session: taskbridge.Session) -> str:
     if not missing:
       break
     left = session.time_left()
-    if left is not None and left <= share(WORK_STOP_SHARE) + min_step:
+    if left is not None and left <= share(VERIFY_STOP_SHARE) + min_step:
       await session.log(
           f"deliverables still missing {missing}; no worker time left")
       break
