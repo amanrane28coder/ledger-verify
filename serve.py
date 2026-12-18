@@ -2247,6 +2247,44 @@ async def _ensure_zip_deliverables(
   return created
 
 
+
+async def _task_file_deliverables(agent: Agent, task: str) -> list[str]:
+  """Extract required deliverable filenames from task.md in workdir.
+
+  Runs #21-23: planner returned ~122 chars, planned deliverables [],
+  worker coded engines and zipped scripts. Required inner filenames
+  live in task.md, which only the model read. Harness reads it
+  deterministically (generic: any task.md, no task-specific names),
+  taking backticked filenames with deliverable extensions, excluding
+  input-looking paths under project/ and source docs.
+  """
+  texts = [task]
+  try:
+    r = await agent.session.exec(
+        "find " + shlex.quote(agent.session.workdir)
+        + " -maxdepth 3 -name task.md -type f 2>/dev/null | head -5", 60)
+    for path in (r.get("output") or "").splitlines():
+      path = path.strip()
+      if path:
+        rr = await agent.session.exec(
+            "head -c 60000 " + shlex.quote(path), 60)
+        texts.append(rr.get("output") or "")
+  except Exception:
+    pass
+  exts = r"(?:xlsx|xls|csv|pdf|docx|md|dxf|zip|json)"
+  out: list[str] = []
+  for text in texts:
+    for cand in re.findall(r"`([^`\s]+\." + exts + r")`", text):
+      cand = cand.strip(";:()[]<>\"'").rstrip(".,")
+      low = cand.lower()
+      if ("/project/" in low or low.startswith("project/")
+              or "task.md" in low or "://" in cand):
+        continue
+      if cand not in out:
+        out.append(cand)
+  return out[:20]
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs plan -> work -> verify -> fix on `session`; returns the summary.
 
@@ -2303,6 +2341,20 @@ async def solve(session: taskbridge.Session) -> str:
         stop_at=share(PLAN_STOP_SHARE), wrap_sec=wrap,
         max_elapsed=cap(0.05, 240, 900),
     )
+  if len(plan) < 500 or not _deliverable_paths(plan):
+    await session.log(f"plan too thin ({len(plan)} chars); retrying planner")
+    retry = await agent.run_phase(
+        "planner", PLANNER,
+        task + "\n\nHARNESS: your previous plan was missing/too short. "
+        "Reply ONLY with the full plan in the exact required format, "
+        "starting with ## Deliverables listing every graded file path "
+        "in backticks, copied exactly from task.md.",
+        {"bash", "read_file", "mcp"},
+        stop_at=share(PLAN_STOP_SHARE), wrap_sec=wrap,
+        max_elapsed=cap(0.05, 240, 900),
+    )
+    if len(retry) > len(plan):
+      plan = retry
   await session.log(f"plan ({len(plan)} chars): {plan[:1000]}")
   # Persist plan + ledger skeleton deterministically, before any model work
   # that could crash: the ledger then exists even if the worker dies early.
@@ -2322,9 +2374,18 @@ async def solve(session: taskbridge.Session) -> str:
 
   # (B) Worker, with the ledger discipline in its prompt.
   deliverables = _deliverable_paths(plan)
+  for extra in await _task_file_deliverables(agent, task):
+    if extra not in deliverables:
+      deliverables.append(extra)
   await session.log(f"planned deliverables: {deliverables}")
   before = await _snapshot_files(session)
   worker_user = task
+  if deliverables:
+    worker_user += (
+        "\n\n## HARNESS-ENFORCED DELIVERABLES (create these FIRST, "
+        "skeleton with real structure, before any calculation engine; "
+        "scripts alone score 0):\n"
+        + "\n".join("- `" + d + "`" for d in deliverables))
   if plan:
     worker_user += f"\n\n## Plan (correct it where the files show it is wrong)\n{plan}"
   summary = await agent.run_phase(
