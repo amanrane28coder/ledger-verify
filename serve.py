@@ -2099,6 +2099,7 @@ async def _missing_deliverables(
         names = set((r.get("output") or "").split())
       except Exception:
         names = set()
+      missing = [m for m in missing if m.rsplit("/",1)[-1] not in names]
       lacking = sorted(planned_names - names)
       if lacking:
         missing.append(zp + " (zip lacks planned deliverables: "
