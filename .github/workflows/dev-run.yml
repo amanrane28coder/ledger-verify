@@ -49,8 +49,16 @@ jobs:
             && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
           serve: /opt/harness/venv/bin/python {src}/serve.py
           env:
+            # Intentionally below repo submission.yaml (400000 / serve.py
+            # 32000 default): local NIM models have a smaller context window.
             COMPACT_AT_TOKENS: "60000"
             MAX_OUTPUT_TOKENS: "8000"
+            # Token-cap hardening: must match repo submission.yaml defaults
+            # (this generated file overwrites it for the local variant).
+            PLE_INPUT_TOKEN_CAP: "1500000"
+            PLE_OUTPUT_TOKEN_CAP: "250000"
+            PLE_MAX_MODEL_CALLS: "220"
+            PLE_MAX_RETRIES_PER_CALL: "4"
           YAML
           git init -q && git add -A && git -c user.email=ci@local -c user.name=CI commit -qm local-dev
       - name: Probe NVIDIA models
@@ -87,4 +95,7 @@ jobs:
             results/
             /tmp/ple/runs/
             /tmp/harness-local/artifacts/
+          # Task outputs include dot-dirs (.apps_data/, .ledger-verify/);
+          # upload-artifact excludes hidden files by default.
+          include-hidden-files: true
           retention-days: 30
