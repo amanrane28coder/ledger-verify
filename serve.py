@@ -39,6 +39,7 @@ import asyncio
 import json
 import os
 import posixpath
+import random
 import re
 import shlex
 import sys
@@ -107,6 +108,39 @@ MUTATING_MCP = re.compile(
     r"insert|upload|submit|approve|reject|close|open|move|rename|set|add|"
     r"assign|invite|pay|order|cancel)([_\-]|$)", re.I)
 RETRY_WAITS = (5, 15, 30, 60, 60, 60, 60, 60, 120, 120)
+# --- token-cap hardening (spec: writeup/token-cap-spec.md) ---
+# Hard cumulative caps per task, env-configurable. Defaults ON so Stage 2
+# host runs inherit them; paid/smoke runs set PLE_INPUT_TOKEN_CAP=1000000.
+# Input counts gross prompt tokens (cache_read reported separately, still
+# counted) for billing safety. Phase shares cap planner/worker/verifier at
+# 5/60/15% of the input cap, so fix always keeps >=20% (unused share rolls
+# to fix, never to planner: fix is governed only by the global cap).
+DEFAULT_INPUT_TOKEN_CAP = 1_500_000
+DEFAULT_OUTPUT_TOKEN_CAP = 250_000
+DEFAULT_MAX_MODEL_CALLS = 220
+DEFAULT_MAX_RETRIES_PER_CALL = 4
+DEFAULT_PHASE_INPUT_SHARES = {"planner": 0.05, "worker": 0.60,
+                              "verifier": 0.15, "fix": 0.20}
+TOKEN_LOG_PATH = LEDGER_DIR + "/token-log.jsonl"
+
+
+def _env_int(name: str, default: int) -> int:
+  try:
+    return max(0, int(os.environ.get(name, "") or default))
+  except ValueError:
+    return default
+
+
+def _phase_input_shares() -> dict[str, float]:
+  shares = dict(DEFAULT_PHASE_INPUT_SHARES)
+  for part in os.environ.get("PLE_PHASE_INPUT_SHARES", "").split(","):
+    if ":" in part:
+      name, _, value = part.partition(":")
+      try:
+        shares[name.strip()] = min(1.0, max(0.0, float(value)))
+      except ValueError:
+        pass
+  return shares
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -853,6 +887,14 @@ class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
   """Raised when a streamed reply is cut off by its per-call deadline."""
 
 
+class TokenCapExceeded(Exception):
+  """Hard cumulative token/call cap hit; no further model calls allowed."""
+
+
+class PhaseTokenBudgetExceeded(Exception):
+  """This phase used its input-token share; end it, keep global budget."""
+
+
 class StreamBadRequest(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """Raised when an SSE stream reports a non-retryable bad request error.
 
@@ -934,6 +976,24 @@ class Agent:
     self.allowed_tools: set[str] | None = None  # None = all; "mcp" = MCP tools
     self.read_only_mcp = False
     self.total_tokens = {"input": 0, "output": 0, "cache_read": 0}
+    # token-cap hardening state (env read per Agent so tests/runs override)
+    self.input_token_cap = _env_int(
+        "PLE_INPUT_TOKEN_CAP", DEFAULT_INPUT_TOKEN_CAP)
+    self.output_token_cap = _env_int(
+        "PLE_OUTPUT_TOKEN_CAP", DEFAULT_OUTPUT_TOKEN_CAP)
+    self.max_model_calls = _env_int(
+        "PLE_MAX_MODEL_CALLS", DEFAULT_MAX_MODEL_CALLS)
+    self.max_retries_per_call = _env_int(
+        "PLE_MAX_RETRIES_PER_CALL", DEFAULT_MAX_RETRIES_PER_CALL)
+    self.phase_input_shares = _phase_input_shares()
+    self.phase_input_tokens: dict[str, int] = {}
+    self.model_calls = 0
+    self.cap_exceeded = False
+    self.cap_reason = ""
+    self.deliverables: list[str] = []
+    self._soft_warned: set[int] = set()
+    self._pending_soft: int | None = None
+    self._skeleton_checked = False
 
   async def prepare(self) -> None:
     """Connects MCP tools once; phases then share them."""
@@ -1014,8 +1074,19 @@ class Agent:
         return await self.finish(
             "This phase's time budget is used up.", floor=stop_at
         )
+      if self._pending_soft is not None:
+        pct, self._pending_soft = self._pending_soft, None
+        self.messages.append({"role": "user", "content": (
+            f"HARNESS TOKEN BUDGET: {pct}% of the input-token cap used. "
+            "Wrap up: deliverable skeletons/files first, no new source "
+            "reads, finish and summarise.")})
       try:
         reply = await self.complete(head=head)
+      except TokenCapExceeded:
+        return await self.cap_finish()
+      except PhaseTokenBudgetExceeded:
+        return await self.finish(
+            "This phase's token budget is used up.", floor=stop_at)
       except OutOfTime:
         return await self.finish(
             "Time is almost up, and the model is not answering.",
@@ -1075,6 +1146,17 @@ class Agent:
             f"\n[{max(0, int((left - stop_at) // 60))} minutes left "
             f"in this phase; {int(left // 60)} minutes left in total]"
         )
+      if (name == "worker" and not self._skeleton_checked
+          and self.input_token_cap
+          and self.total_tokens["input"] >= 0.25 * self.input_token_cap
+          and self.deliverables):
+        self._skeleton_checked = True
+        missing = await _missing_deliverables(self, self.deliverables)
+        if missing:
+          self.messages.append({"role": "user", "content": (
+              "HARNESS SKELETON CHECK (25% token budget): deliverables "
+              "missing: " + ", ".join(missing) + ". Create every skeleton "
+              "at its exact path NOW before any further analysis.")})
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1112,13 +1194,67 @@ class Agent:
               await self.complete(tool_choice="none", reserve=reserve, head="")
           ).text
       )
-    except (CutOff, openai.OpenAIError, OutOfTime):
+    except (CutOff, openai.OpenAIError, OutOfTime, TokenCapExceeded,
+            PhaseTokenBudgetExceeded):
       text = ""
     if text and self.phase_final:
       self.session.final_message = text
     return text or self.phase_text or (
         self.session.final_message if self.phase_final else ""
     )
+
+  def input_fraction(self) -> float:
+    if not self.input_token_cap:
+      return 0.0
+    return self.total_tokens["input"] / self.input_token_cap
+
+  def check_token_budget(self) -> None:
+    """Pre-call enforcement: raises before spending past any cap."""
+    estimate = self.estimate_prompt_tokens()
+    if self.cap_exceeded:
+      raise TokenCapExceeded(self.cap_reason or "token cap exceeded")
+    if self.max_model_calls and self.model_calls >= self.max_model_calls:
+      raise TokenCapExceeded(
+          f"max model calls {self.max_model_calls} reached")
+    if self.input_token_cap and (
+        self.total_tokens["input"] + estimate > self.input_token_cap):
+      raise TokenCapExceeded(
+          f"input cap {self.input_token_cap}: used "
+          f"{self.total_tokens['input']} + est {estimate}")
+    if self.output_token_cap and (
+        self.total_tokens["output"] >= self.output_token_cap):
+      raise TokenCapExceeded(
+          f"output cap {self.output_token_cap} reached")
+    share = self.phase_input_shares.get(self.phase_name)
+    if share is not None and self.phase_name != "fix" \
+        and self.input_token_cap:
+      used = self.phase_input_tokens.get(self.phase_name, 0)
+      if used + estimate > share * self.input_token_cap:
+        raise PhaseTokenBudgetExceeded(
+            f"{self.phase_name} share {share:.0%} of "
+            f"{self.input_token_cap}: used {used} + est {estimate}")
+
+  async def cap_finish(self) -> str:
+    """Deterministic kill-switch finish: no model call, clean exit text."""
+    if not self.cap_exceeded:
+      self.cap_exceeded = True
+      self.cap_reason = self.cap_reason or "token cap exceeded"
+    await self.session.log(
+        f"TOKEN_CAP_KILL phase={self.phase_name} "
+        f"input={self.total_tokens['input']} "
+        f"output={self.total_tokens['output']} "
+        f"cache_read={self.total_tokens['cache_read']} "
+        f"calls={self.model_calls} reason={self.cap_reason}")
+    text = self.phase_text or (
+        self.session.final_message if self.phase_final else "")
+    note = (f"[Harness token cap reached ({self.cap_reason}); stopped "
+            f"model calls at input={self.total_tokens['input']}, "
+            f"output={self.total_tokens['output']}, "
+            f"calls={self.model_calls}. Deliverables packaged as-is.]")
+    out = (text + "\n\n" + note) if text else note
+    if self.phase_final:
+      self.session.final_message = out
+    return out
 
   async def connect_mcp(self) -> str:
     """Connects to the task's MCP servers and registers their tools.
@@ -1251,8 +1387,10 @@ class Agent:
         reason.
     """
     reserve = self.phase_stop_at if reserve is None else reserve
-    waits = iter(RETRY_WAITS)
+    waits = iter(RETRY_WAITS[:self.max_retries_per_call])
     while True:
+      self.check_token_budget()
+      self.model_calls += 1
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
@@ -1278,6 +1416,8 @@ class Agent:
       hinted = re.search(r"try again in ([0-9.]+)s", str(failure))
       if hinted:
         wait = max(wait, float(hinted.group(1)) + 2)
+      if "429" in str(failure):
+        wait = wait + random.uniform(0, wait * 0.25)  # jitter, never parallel
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
@@ -1684,11 +1824,41 @@ class Agent:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
     self.prompt_tokens = reply.usage.prompt_tokens or 0
-    self.total_tokens["input"] += reply.usage.prompt_tokens or 0
-    self.total_tokens["output"] += reply.usage.completion_tokens or 0
+    inp = reply.usage.prompt_tokens or 0
+    out = reply.usage.completion_tokens or 0
+    self.total_tokens["input"] += inp
+    self.total_tokens["output"] += out
+    self.phase_input_tokens[self.phase_name] = (
+        self.phase_input_tokens.get(self.phase_name, 0) + inp)
     details = getattr(reply.usage, "prompt_tokens_details", None)
-    self.total_tokens["cache_read"] += getattr(details, "cached_tokens", 0) or 0
+    cached = getattr(details, "cached_tokens", 0) or 0
+    self.total_tokens["cache_read"] += cached
+    try:
+      await self.session.write_file(
+          self.path(TOKEN_LOG_PATH),
+          json.dumps({
+              "ts": time.time(), "phase": self.phase_name, "model": MODEL,
+              "input": inp, "output": out, "cache_read": cached,
+              "cum_input": self.total_tokens["input"],
+              "cum_output": self.total_tokens["output"],
+              "calls": self.model_calls}) + "\n",
+          append=True)
+    except Exception:
+      pass  # telemetry must never break the run
     await self.report(reply)
+    frac = self.input_fraction()
+    for pct in (70, 90):
+      if frac >= pct / 100 and pct not in self._soft_warned:
+        self._soft_warned.add(pct)
+        self._pending_soft = pct
+    if (self.input_token_cap
+        and self.total_tokens["input"] >= self.input_token_cap) or (
+        self.output_token_cap
+        and self.total_tokens["output"] >= self.output_token_cap):
+      self.cap_exceeded = True
+      self.cap_reason = (
+          f"input {self.total_tokens['input']}/{self.input_token_cap}, "
+          f"output {self.total_tokens['output']}/{self.output_token_cap}")
 
   async def report(self, reply: Reply) -> None:
     """Reports token usage from `reply` to the evaluator session if present.
@@ -2116,6 +2286,57 @@ async def _missing_deliverables(
   return missing
 
 
+# Runs in task container: argv = planned paths. Prints one problem per line:
+# placeholder text in text deliverables, unparseable pdf/office/zip.
+_GATE_SCRIPT = r"""
+import os, re, sys, zipfile
+bad = re.compile(r"\b(TODO|TBD|lorem ipsum|placeholder)\b", re.I)
+for path in sys.argv[1:]:
+    if not (os.path.isfile(path) and os.path.getsize(path) > 0):
+        continue  # missing/empty already reported by _missing_deliverables
+    low = path.lower()
+    try:
+        if low.endswith((".zip", ".xlsx", ".xlsm", ".docx", ".pptx")):
+            zipfile.ZipFile(path).testzip()
+        elif low.endswith(".pdf"):
+            with open(path, "rb") as f:
+                if not f.read(5).startswith(b"%PDF"):
+                    print(path + " (not a parseable PDF)")
+        elif low.endswith((".md", ".txt", ".csv", ".json")):
+            with open(path, "rb") as f:
+                text = f.read(2_000_000).decode("utf-8", "ignore")
+            m = bad.search(text)
+            if m:
+                print(path + " (placeholder text: " + m.group(0) + ")")
+    except Exception as exc:
+        print(path + " (unparseable: " + type(exc).__name__ + ")")
+"""
+
+
+async def _deliverable_problems(agent: Agent, paths: list[str]) -> list[str]:
+  """Missing/empty (existing gate) + placeholder/unparseable deliverables."""
+  problems = await _missing_deliverables(agent, paths)
+  if not paths:
+    return problems
+  try:
+    result = await agent.session.exec(
+        "python3 -c " + shlex.quote(_GATE_SCRIPT) + " "
+        + " ".join(shlex.quote(agent.path(p)) for p in paths), 60)
+    for line in (result.get("output") or "").splitlines():
+      line = line.strip()
+      if line:
+        # report with the planned (relative) name where possible
+        for planned in paths:
+          if line.startswith(agent.path(planned)):
+            line = planned + line[len(agent.path(planned)):]
+            break
+        if line not in problems:
+          problems.append(line)
+  except Exception:
+    pass  # a failed gate must not invent problems
+  return problems
+
+
 def _zip_deliverable_paths(task: str, deliverables: list[str]) -> list[str]:
   """Zip paths named as deliverables in the plan or task text. Generic."""
   paths: list[str] = []
@@ -2378,6 +2599,7 @@ async def solve(session: taskbridge.Session) -> str:
   for extra in await _task_file_deliverables(agent, task):
     if extra not in deliverables:
       deliverables.append(extra)
+  agent.deliverables = deliverables
   await session.log(f"planned deliverables: {deliverables}")
   before = await _snapshot_files(session)
   worker_user = task
@@ -2407,7 +2629,10 @@ async def solve(session: taskbridge.Session) -> str:
   created_zips = await _ensure_zip_deliverables(
       agent, zip_paths, deliverables, before)
   for nudge in range(MAX_DELIVERABLE_NUDGES):
-    missing = await _missing_deliverables(agent, deliverables)
+    if agent.cap_exceeded:
+      await session.log("token cap hit; skipping deliverable nudges")
+      break
+    missing = await _deliverable_problems(agent, deliverables)
     if not deliverables:
       after = await _snapshot_files(session)
       changed = [p for p, stamp in after.items() if before.get(p) != stamp]
@@ -2450,6 +2675,13 @@ async def solve(session: taskbridge.Session) -> str:
   # (C) Independent verifier (fresh conversation) + fix rounds.
   fixed_any = False
   for round_no in range(MAX_FIX_ROUNDS):
+    if agent.cap_exceeded:
+      await session.log("token cap hit; skipping verifier/fix rounds")
+      break
+    if agent.input_fraction() >= 0.90:
+      await session.log(
+          "90% token cap used; verifier skipped, deliverable gate only")
+      break
     left = session.time_left()
     if left is not None and left <= wrap + min_step:
       break
@@ -2497,7 +2729,17 @@ async def solve(session: taskbridge.Session) -> str:
     await _ensure_zip_deliverables(
         agent, zip_paths, deliverables, before,
         force=set(zip_paths) if fixed_any else set(created_zips))
-  await session.log(f"ledger-verify done: tokens {agent.total_tokens}")
+  # Deterministic final gate + disclosure, cap or not.
+  problems = await _deliverable_problems(agent, deliverables)
+  if problems:
+    note = ("[Harness deliverable gate: unresolved problems: "
+            + "; ".join(problems) + "]")
+    summary = (summary + "\n\n" + note) if summary else note
+    session.final_message = summary
+  await session.log(
+      f"ledger-verify done: tokens {agent.total_tokens} "
+      f"calls={agent.model_calls} cap_exceeded={agent.cap_exceeded} "
+      f"phase_input={agent.phase_input_tokens}")
   return summary or session.final_message
 
 if __name__ == "__main__":

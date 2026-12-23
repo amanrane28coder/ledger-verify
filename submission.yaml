@@ -12,3 +12,8 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 # submitted model_api is switched to a smaller-window model.
 env:
   COMPACT_AT_TOKENS: "400000"
+  # Token-cap hardening defaults ON for host/Stage 2 runs (see serve.py).
+  PLE_INPUT_TOKEN_CAP: "1500000"
+  PLE_OUTPUT_TOKEN_CAP: "250000"
+  PLE_MAX_MODEL_CALLS: "220"
+  PLE_MAX_RETRIES_PER_CALL: "4"
