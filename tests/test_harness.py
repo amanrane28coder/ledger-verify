@@ -102,6 +102,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if STATE["scenario"] == "fail500":
+            STATE["counts"]["fail500"] = STATE["counts"].get("fail500", 0) + 1
+            payload = json.dumps({"error": {"message": "boom"}}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         phase = phase_of(body["messages"])
         n = STATE["counts"].get(phase, 0)
         STATE["counts"][phase] = n + 1
@@ -290,6 +299,113 @@ async def test_missing_zip_created_by_harness():
     print("ok missing zip created by harness:", zpath.stat().st_size, "bytes")
 
 
+def cap_env(**kw):
+    old = {k: os.environ.get(k) for k in kw}
+    os.environ.update(kw)
+    return old
+
+
+def restore_env(old):
+    for k, v in old.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+async def test_token_cap_kill_switch_mock_run():
+    # Mock run proving cap triggers: 100 input tokens/call, cap 1400,
+    # phase shares opened to 1.0 to isolate the global hard cap.
+    reset("pass")
+    old = cap_env(PLE_INPUT_TOKEN_CAP="1400",
+                  PLE_PHASE_INPUT_SHARES="planner:1,worker:1,verifier:1,fix:1")
+    try:
+        s = FakeSession(LONG_TASK, 21600)
+        summary = await serve.solve(s)
+    finally:
+        restore_env(old)
+    assert STATE["phases"] == ["planner", "worker"], STATE["phases"]
+    assert "token cap" in summary.lower(), summary
+    assert any("TOKEN_CAP_KILL" in log for log in s.logs), s.logs
+    assert Path(s.workdir, "deliverable.txt").exists()  # partial packaged
+    log = Path(s.workdir, ".ledger-verify/token-log.jsonl")
+    assert log.exists() and len(log.read_text().splitlines()) >= 3
+    print("ok token-cap kill-switch mock run:", STATE["phases"],
+          "| calls:", sum(STATE["counts"].values()))
+
+
+async def test_phase_share_and_pre_post_cap():
+    old = cap_env(PLE_INPUT_TOKEN_CAP="10000")  # planner share 5% = 500
+    try:
+        s = FakeSession(LONG_TASK, 21600)
+        agent = serve.Agent(s)
+        agent.phase_name = "planner"
+        agent.messages = [{"role": "user", "content": "hi"}]
+        agent.phase_input_tokens["planner"] = 499
+        try:
+            agent.check_token_budget()
+            raise AssertionError("phase share not enforced")
+        except serve.PhaseTokenBudgetExceeded:
+            pass
+        # fix is governed only by global cap (rollover guarantee)
+        agent.phase_name = "fix"
+        agent.phase_input_tokens["fix"] = 9000
+        agent.check_token_budget()
+        # post-call crossing sets cap_exceeded in record()
+        agent.phase_name = "worker"
+        agent.total_tokens["input"] = 9950
+        reply = serve.Reply()
+        reply.usage = type("U", (), {"prompt_tokens": 100,
+                                     "completion_tokens": 5,
+                                     "prompt_tokens_details": None})()
+        await agent.record(reply)
+        assert agent.cap_exceeded and agent.total_tokens["input"] == 10050
+        try:
+            agent.check_token_budget()
+            raise AssertionError("cap not enforced pre-call")
+        except serve.TokenCapExceeded:
+            pass
+    finally:
+        restore_env(old)
+    print("ok phase share rollover + pre/post-call cap")
+
+
+async def test_placeholder_and_parse_gate():
+    s = FakeSession(LONG_TASK, 21600)
+    agent = serve.Agent(s)
+    Path(s.workdir, "memo.md").write_text("TODO: fill this in\n")
+    Path(s.workdir, "report.pdf").write_bytes(b"not a pdf at all")
+    Path(s.workdir, "good.txt").write_text("answer 42\n")
+    problems = await serve._deliverable_problems(
+        agent, ["memo.md", "report.pdf", "good.txt", "missing.txt"])
+    joined = " | ".join(problems)
+    assert "placeholder" in joined and "memo.md" in joined, problems
+    assert "parseable PDF" in joined, problems
+    assert "missing.txt" in joined and "good.txt" not in joined, problems
+    print("ok placeholder/parse gate:", problems)
+
+
+async def test_retry_cap():
+    reset("fail500")
+    old_waits = serve.RETRY_WAITS
+    serve.RETRY_WAITS = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    try:
+        s = FakeSession(LONG_TASK, 21600)
+        agent = serve.Agent(s)  # default PLE_MAX_RETRIES_PER_CALL=4
+        assert agent.max_retries_per_call == 4
+        agent.messages = [{"role": "user", "content": "hi"}]
+        try:
+            await agent.complete()
+            raise AssertionError("500s should exhaust retries")
+        except Exception:
+            pass
+    finally:
+        serve.RETRY_WAITS = old_waits
+    # 1 initial attempt + exactly 4 retries, not the old 10
+    assert STATE["counts"]["fail500"] == 5, STATE["counts"]
+    print("ok retry cap: 5 attempts (1+4)")
+
+
 async def main():
     await test_fix_flow()
     await test_pass_stops()
@@ -298,6 +414,10 @@ async def main():
     await test_deliverable_path_parsing()
     await test_smoke_single_phase()
     await test_read_only_gating()
+    await test_token_cap_kill_switch_mock_run()
+    await test_phase_share_and_pre_post_cap()
+    await test_placeholder_and_parse_gate()
+    await test_retry_cap()
     print("ALL TESTS PASSED")
 
 
