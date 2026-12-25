@@ -12,6 +12,9 @@ on:
       model:
         description: "NVIDIA NIM model id for harness + judge"
         default: "meta/llama-3.3-70b-instruct"
+      token_cap:
+        description: "PLE_INPUT_TOKEN_CAP for harness (ablation cap-off = 999999999)"
+        default: "1500000"
 jobs:
   dev:
     runs-on: ubuntu-latest
@@ -53,9 +56,10 @@ jobs:
             # 32000 default): local NIM models have a smaller context window.
             COMPACT_AT_TOKENS: "60000"
             MAX_OUTPUT_TOKENS: "8000"
-            # Token-cap hardening: must match repo submission.yaml defaults
+            # Token-cap hardening: default matches repo submission.yaml
             # (this generated file overwrites it for the local variant).
-            PLE_INPUT_TOKEN_CAP: "1500000"
+            # Ablation cap-off arm dispatches token_cap=999999999.
+            PLE_INPUT_TOKEN_CAP: "${{ inputs.token_cap }}"
             PLE_OUTPUT_TOKEN_CAP: "250000"
             PLE_MAX_MODEL_CALLS: "220"
             PLE_MAX_RETRIES_PER_CALL: "4"
