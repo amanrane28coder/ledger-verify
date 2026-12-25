@@ -112,9 +112,11 @@ RETRY_WAITS = (5, 15, 30, 60, 60, 60, 60, 60, 120, 120)
 # Hard cumulative caps per task, env-configurable. Defaults ON so Stage 2
 # host runs inherit them; paid/smoke runs set PLE_INPUT_TOKEN_CAP=1000000.
 # Input counts gross prompt tokens (cache_read reported separately, still
-# counted) for billing safety. Phase shares cap planner/worker/verifier at
-# 5/60/15% of the input cap, so fix always keeps >=20% (unused share rolls
-# to fix, never to planner: fix is governed only by the global cap).
+# counted) for billing safety. Phase shares cap planner/worker/verifier/fix
+# at 5/60/15/20% of the input cap. Fix is NOT exempt: solar runs #51/#56
+# burned ~353k fix tokens past the 20% share, hit the global cap inside
+# fix, and packaged no deliverable (0.0). Fix also stops at 90% of the
+# global cap, reserving the last 10% so packaging/gate always run.
 DEFAULT_INPUT_TOKEN_CAP = 1_500_000
 DEFAULT_OUTPUT_TOKEN_CAP = 250_000
 DEFAULT_MAX_MODEL_CALLS = 220
@@ -991,6 +993,8 @@ class Agent:
     self.cap_exceeded = False
     self.cap_reason = ""
     self.deliverables: list[str] = []
+    self.zip_paths: list[str] = []
+    self.snapshot_before: dict[str, str] = {}
     self._soft_warned: set[int] = set()
     self._pending_soft: int | None = None
     self._skeleton_checked = False
@@ -1225,9 +1229,14 @@ class Agent:
         self.total_tokens["output"] >= self.output_token_cap):
       raise TokenCapExceeded(
           f"output cap {self.output_token_cap} reached")
+    if self.phase_name == "fix" and self.input_token_cap and (
+        self.total_tokens["input"] + estimate
+        > 0.90 * self.input_token_cap):
+      raise PhaseTokenBudgetExceeded(
+          f"fix 90% cap ceiling: used {self.total_tokens['input']} "
+          f"+ est {estimate} of {self.input_token_cap}")
     share = self.phase_input_shares.get(self.phase_name)
-    if share is not None and self.phase_name != "fix" \
-        and self.input_token_cap:
+    if share is not None and self.input_token_cap:
       used = self.phase_input_tokens.get(self.phase_name, 0)
       if used + estimate > share * self.input_token_cap:
         raise PhaseTokenBudgetExceeded(
@@ -1239,6 +1248,20 @@ class Agent:
     if not self.cap_exceeded:
       self.cap_exceeded = True
       self.cap_reason = self.cap_reason or "token cap exceeded"
+    # Deterministic deliverable re-check + packaging attempt, no model
+    # call: a cap kill inside fix must not strand an unpackaged zip or
+    # silently claim deliverables that are not on disk (solar #51/#56).
+    missing: list[str] = []
+    try:
+      if self.zip_paths:
+        await _ensure_zip_deliverables(
+            self, self.zip_paths, self.deliverables,
+            self.snapshot_before, force=set(self.zip_paths))
+      missing = await _missing_deliverables(self, self.deliverables)
+    except Exception as exc:  # re-check must never block clean exit
+      await self.session.log(f"cap deliverable re-check failed: {exc}")
+    await self.session.log(
+        f"CAP_DELIVERABLE_RECHECK missing={missing}")
     await self.session.log(
         f"TOKEN_CAP_KILL phase={self.phase_name} "
         f"input={self.total_tokens['input']} "
@@ -1250,7 +1273,12 @@ class Agent:
     note = (f"[Harness token cap reached ({self.cap_reason}); stopped "
             f"model calls at input={self.total_tokens['input']}, "
             f"output={self.total_tokens['output']}, "
-            f"calls={self.model_calls}. Deliverables packaged as-is.]")
+            f"calls={self.model_calls}. Deliverables packaged as-is."
+            + (f" Missing deliverables: {', '.join(missing)}."
+               if missing else
+               " Deliverable re-check: all present."
+               if self.deliverables else "")
+            + "]")
     out = (text + "\n\n" + note) if text else note
     if self.phase_final:
       self.session.final_message = out
@@ -2602,6 +2630,9 @@ async def solve(session: taskbridge.Session) -> str:
   agent.deliverables = deliverables
   await session.log(f"planned deliverables: {deliverables}")
   before = await _snapshot_files(session)
+  zip_paths = _zip_deliverable_paths(task, deliverables)
+  agent.zip_paths = zip_paths
+  agent.snapshot_before = before
   worker_user = task
   if deliverables:
     worker_user += (
@@ -2625,7 +2656,6 @@ async def solve(session: taskbridge.Session) -> str:
   # plan named none, that any file outside the ledger changed), and send
   # the worker back -- same conversation, skeleton-first order -- until
   # gradeable files exist or the worker's time share runs out.
-  zip_paths = _zip_deliverable_paths(task, deliverables)
   created_zips = await _ensure_zip_deliverables(
       agent, zip_paths, deliverables, before)
   for nudge in range(MAX_DELIVERABLE_NUDGES):
@@ -2703,6 +2733,10 @@ async def solve(session: taskbridge.Session) -> str:
         f"tokens so far {agent.total_tokens}"
     )
     if _is_pass(verdict):
+      break
+    if agent.input_fraction() >= 0.90:
+      await session.log(
+          "90% token cap used; fix skipped, packaging/gate only")
       break
     left = session.time_left()
     if left is not None and left <= wrap + min_step:
