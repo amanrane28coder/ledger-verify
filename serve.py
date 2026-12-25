@@ -121,8 +121,13 @@ DEFAULT_INPUT_TOKEN_CAP = 1_500_000
 DEFAULT_OUTPUT_TOKEN_CAP = 250_000
 DEFAULT_MAX_MODEL_CALLS = 220
 DEFAULT_MAX_RETRIES_PER_CALL = 4
-DEFAULT_PHASE_INPUT_SHARES = {"planner": 0.05, "worker": 0.60,
-                              "verifier": 0.15, "fix": 0.20}
+# Worker capped at 45%: runs #57-59 worker burned ~60% reading sources,
+# deliverable nudges then had no budget and verifier/fix burned the rest
+# with nothing to grade. 15% is reserved for the packaging gate (B2),
+# which runs BEFORE verifier/fix and cannot be spent by the worker.
+DEFAULT_PHASE_INPUT_SHARES = {"planner": 0.05, "worker": 0.45,
+                              "packaging": 0.15, "verifier": 0.15,
+                              "fix": 0.20}
 TOKEN_LOG_PATH = LEDGER_DIR + "/token-log.jsonl"
 
 
@@ -1152,15 +1157,16 @@ class Agent:
         )
       if (name == "worker" and not self._skeleton_checked
           and self.input_token_cap
-          and self.total_tokens["input"] >= 0.25 * self.input_token_cap
-          and self.deliverables):
+          and self.total_tokens["input"] >= 0.25 * self.input_token_cap):
         self._skeleton_checked = True
         missing = await _missing_deliverables(self, self.deliverables)
-        if missing:
+        if missing or not self.deliverables:
           self.messages.append({"role": "user", "content": (
               "HARNESS SKELETON CHECK (25% token budget): deliverables "
-              "missing: " + ", ".join(missing) + ". Create every skeleton "
-              "at its exact path NOW before any further analysis.")})
+              "missing: " + (", ".join(missing) or
+              "(paths not extracted; derive exact paths from the task)")
+              + ". Create every skeleton at its exact path NOW, with real "
+              "structure, before any further analysis or source reading.")})
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -2521,10 +2527,21 @@ async def _task_file_deliverables(agent: Agent, task: str) -> list[str]:
         texts.append(rr.get("output") or "")
   except Exception:
     pass
-  exts = r"(?:xlsx|xls|csv|pdf|docx|md|dxf|zip|json)"
+  exts = r"(?:xlsx|xls|csv|pdf|docx|pptx|md|txt|dxf|zip|json)"
   out: list[str] = []
   for text in texts:
-    for cand in re.findall(r"`([^`\s]+\." + exts + r")`", text):
+    cands = re.findall(r"`([^`\s]+\." + exts + r")`", text)
+    # Runs #57-59: planner produced no plan and task text named the
+    # deliverable unbackticked, so extraction returned [] and every
+    # gate no-opped. Also take unbackticked paths/filenames on lines
+    # that talk about delivering/outputting/submitting a file.
+    for line in text.splitlines():
+      if re.search(r"deliver|output|submit|save|create|produce|filed|"
+                   r"package|memo|report|write", line, re.I):
+        cands += re.findall(
+            r"(?<![\w/.-])((?:[\w.-]+/)*[\w][\w.-]*\." + exts + r")\b",
+            line)
+    for cand in cands:
       cand = cand.strip(";:()[]<>\"'").rstrip(".,")
       low = cand.lower()
       if ("/project/" in low or low.startswith("project/")
@@ -2634,12 +2651,15 @@ async def solve(session: taskbridge.Session) -> str:
   agent.zip_paths = zip_paths
   agent.snapshot_before = before
   worker_user = task
-  if deliverables:
-    worker_user += (
-        "\n\n## HARNESS-ENFORCED DELIVERABLES (create these FIRST, "
-        "skeleton with real structure, before any calculation engine; "
-        "scripts alone score 0):\n"
-        + "\n".join("- `" + d + "`" for d in deliverables))
+  worker_user += (
+      "\n\n## HARNESS-ENFORCED DELIVERABLES (create these FIRST, "
+      "within your first 3 tool calls, skeleton with real structure, "
+      "before reading sources in depth or any calculation engine; "
+      "scripts alone score 0; fill the skeleton in as you learn):\n"
+      + ("\n".join("- `" + d + "`" for d in deliverables) if deliverables
+         else "- (harness could not extract paths: derive the exact "
+              "deliverable path(s)/format from the task text above and "
+              "create the skeleton(s) first anyway)"))
   if plan:
     worker_user += f"\n\n## Plan (correct it where the files show it is wrong)\n{plan}"
   summary = await agent.run_phase(
@@ -2678,8 +2698,9 @@ async def solve(session: taskbridge.Session) -> str:
         f"deliverable check {nudge + 1}: missing {missing}; "
         "sending worker back")
     summary = await agent.run_phase(
-        "worker", WORKER,
-        "HARNESS CHECK: the deliverable file(s) below do not exist yet "
+        "packaging", WORKER,
+        "HARNESS PACKAGING GATE (reserved budget, before verifier/fix): "
+        "the deliverable file(s) below do not exist yet "
         "(or are empty), so there is currently nothing to grade:\n"
         + "\n".join("- " + p for p in missing)
         + "\nStop reading sources. Your first actions now must create "
@@ -2690,7 +2711,8 @@ async def solve(session: taskbridge.Session) -> str:
         "confirm it parses and is non-empty, and only then reply with "
         "your summary. If a path above is wrong against the task text, "
         "create the file at the task's path instead and note the "
-        "correction in the ledger.",
+        "correction in the ledger. Task text for exact paths:\n"
+        + task[:6000],
         None, stop_at=share(WORK_STOP_SHARE), wrap_sec=wrap,
         max_elapsed=cap(0.05, 300, 900),
         final=True, messages=worker_messages,
